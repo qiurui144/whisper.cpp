@@ -3143,6 +3143,46 @@ static inline float * riscv_zba_mel_row_ptr_w(float * base,
 }
 #endif // __riscv_zba
 
+// ---------------------------------------------------------------------------
+// Zbb clz-based integer floor-log2 helper
+//
+// whisper_zbb_ilog2(x) returns floor(log2(x)) for x > 0.
+//
+// On RVA23 the Zbb CLZ instruction ("clz rd, rs") counts the number of
+// leading zero bits in rs (64-bit register).  For a uint32_t value stored
+// in a 64-bit register the upper 32 bits are zero-extended, so we must
+// operate on a 32-bit view to get the correct count relative to bit 31.
+//
+// Implementation:
+//   clz(x)  = number of leading zeros in the 32-bit representation of x
+//   ilog2   = 31 - clz(x)
+//
+// This replaces a software while-loop / __builtin_clz call with a single
+// in-order instruction (1 cycle latency on X100).
+//
+// Guard: only compiled when both __riscv and __riscv_zbb are defined.
+// __riscv_zbb is set by rv-gcc when -march includes _zbb (RVA23 mandatory).
+//
+// Usage:
+//   int depth = whisper_zbb_ilog2((uint32_t)frame_size);
+//   // depth == log2(frame_size) for power-of-two frame_size
+// ---------------------------------------------------------------------------
+#if defined(__riscv) && defined(__riscv_zbb)
+static inline int whisper_zbb_ilog2(uint32_t x) {
+    // Use 32-bit clzw which counts leading zeros in the low 32 bits.
+    // clzw rd, rs  (RV64 Zbb): rd = clz of rs[31:0], sign-extended result.
+    int lz;
+    __asm__ volatile ("clzw %0, %1" : "=r" (lz) : "r" ((uint32_t)x));
+    return 31 - lz;
+}
+#else
+static inline int whisper_zbb_ilog2(uint32_t x) {
+    // Portable fallback: __builtin_clz on unsigned int (32-bit).
+    // __builtin_clz is UB for x==0; caller must ensure x > 0.
+    return 31 - __builtin_clz(x);
+}
+#endif // __riscv_zbb
+
 static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const std::vector<float> & samples,
                                               int n_samples, int frame_size, int frame_step, int n_threads,
                                               const whisper_filters & filters, whisper_mel & mel) {
