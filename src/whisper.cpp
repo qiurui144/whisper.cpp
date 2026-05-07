@@ -3101,6 +3101,48 @@ static void fft(float* in, int N, float* out) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Zba sh2add helper for float-stride row pointer arithmetic
+//
+// Float arrays indexed as  base[row * n_cols + col]  require the compiler
+// to emit  MUL + ADD  for the row-base address.  On RVA23 the Zba sh2add
+// instruction folds one shift-by-2 into the add, saving one instruction per
+// outer-loop iteration.
+//
+// Guards: __riscv_zba is defined by rv-gcc -march=..._zba (RVA23 profile).
+// Falls back to plain pointer arithmetic on non-Zba targets.
+// ---------------------------------------------------------------------------
+#if defined(__riscv) && defined(__riscv_zba)
+static inline const float * riscv_zba_mel_row_ptr(const float * base,
+                                                    int row, int n_cols) {
+    uintptr_t word_off = (uintptr_t)(unsigned int)row * (uintptr_t)(unsigned int)n_cols;
+    uintptr_t byte_addr;
+    // sh2add rd, rs1, rs2  =>  rd = rs2 + (rs1 << 2)
+    __asm__ volatile ("sh2add %0, %1, %2"
+                      : "=r" (byte_addr)
+                      : "r"  (word_off), "r" ((uintptr_t)base));
+    return (const float *)byte_addr;
+}
+static inline float * riscv_zba_mel_row_ptr_w(float * base,
+                                               int row, int n_cols) {
+    uintptr_t word_off = (uintptr_t)(unsigned int)row * (uintptr_t)(unsigned int)n_cols;
+    uintptr_t byte_addr;
+    __asm__ volatile ("sh2add %0, %1, %2"
+                      : "=r" (byte_addr)
+                      : "r"  (word_off), "r" ((uintptr_t)base));
+    return (float *)byte_addr;
+}
+#else
+static inline const float * riscv_zba_mel_row_ptr(const float * base,
+                                                    int row, int n_cols) {
+    return base + (size_t)row * (size_t)n_cols;
+}
+static inline float * riscv_zba_mel_row_ptr_w(float * base,
+                                               int row, int n_cols) {
+    return base + (size_t)row * (size_t)n_cols;
+}
+#endif // __riscv_zba
+
 static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const std::vector<float> & samples,
                                               int n_samples, int frame_size, int frame_step, int n_threads,
                                               const whisper_filters & filters, whisper_mel & mel) {
@@ -3139,21 +3181,24 @@ static void log_mel_spectrogram_worker_thread(int ith, const float * hann, const
         // mel spectrogram
         for (int j = 0; j < mel.n_mel; j++) {
             double sum = 0.0;
+            // Use Zba sh2add for the float row pointer to eliminate the
+            // MUL+ADD sequence for j*n_fft.
+            const float * filt_row = riscv_zba_mel_row_ptr(filters.data.data(), j, n_fft);
             // unroll loop (suggested by GH user @lunixbochs)
             int k = 0;
             for (k = 0; k < n_fft - 3; k += 4) {
                 sum +=
-                        fft_out[k + 0] * filters.data[j * n_fft + k + 0] +
-                        fft_out[k + 1] * filters.data[j * n_fft + k + 1] +
-                        fft_out[k + 2] * filters.data[j * n_fft + k + 2] +
-                        fft_out[k + 3] * filters.data[j * n_fft + k + 3];
+                        fft_out[k + 0] * filt_row[k + 0] +
+                        fft_out[k + 1] * filt_row[k + 1] +
+                        fft_out[k + 2] * filt_row[k + 2] +
+                        fft_out[k + 3] * filt_row[k + 3];
             }
             // handle n_fft remainder
             for (; k < n_fft; k++) {
-                sum += fft_out[k] * filters.data[j * n_fft + k];
+                sum += fft_out[k] * filt_row[k];
             }
             sum = log10(std::max(sum, 1e-10));
-            mel.data[j * mel.n_len + i] = sum;
+            riscv_zba_mel_row_ptr_w(mel.data.data(), j, mel.n_len)[i] = (float)sum;
         }
     }
 
